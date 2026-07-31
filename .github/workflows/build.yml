@@ -1,0 +1,118 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS Universal
+    runs-on: macos-14
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run native tests
+        run: ./Scripts/test.sh
+
+      - name: Build universal app
+        run: ./Scripts/build-app.sh
+
+      - name: Package app
+        run: |
+          mkdir -p artifacts
+          ditto -c -k --norsrc --keepParent \
+            dist/CodexClaudeSignal.app \
+            artifacts/CodexClaudeCursorSignal-macOS-universal.zip
+          unzip -t artifacts/CodexClaudeCursorSignal-macOS-universal.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexClaudeCursorSignal-macOS-universal
+          path: artifacts/CodexClaudeCursorSignal-macOS-universal.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: Windows/package-lock.json
+
+      - name: Build Windows package
+        shell: pwsh
+        run: .\Windows\build-windows.ps1
+
+      - name: Verify Windows artifact
+        shell: pwsh
+        run: |
+          $ZipPath = "dist-windows/CodexClaudeSignal-Windows-x64.zip"
+          if (-not (Test-Path $ZipPath)) {
+            throw "Windows artifact was not created: $ZipPath"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $Archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+          $Archive.Dispose()
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexClaudeSignal-Windows-x64
+          path: dist-windows/CodexClaudeSignal-Windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - macos
+      - windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CodexClaudeCursorSignal-macOS-universal
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CodexClaudeSignal-Windows-x64
+          path: release-assets
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/*.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/*.zip \
+              --generate-notes \
+              --title "$GITHUB_REF_NAME"
+          fi
